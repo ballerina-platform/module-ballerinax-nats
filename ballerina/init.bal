@@ -14,6 +14,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// The native code validates constraints through constraint-native, which needs the module in the program.
+import ballerina/constraint as _;
 import ballerina/jballerina.java;
 
 function init() {

@@ -7,6 +7,10 @@ This file contains all the notable changes done to the Ballerina NATS package th
 
 - [[#6282] Remove the definition and the usages of the deprecated `nats:Message` record](https://github.com/ballerina-platform/ballerina-library/issues/6282)
 
+### Fixed
+
+- [[#9426] Depend on `ballerina/constraint` so that constraint validation works in programs that do not import it](https://github.com/ballerina-platform/ballerina-library/issues/9426)
+
 ## [2.10.0] - 2023-09-18
 
 ### Changed

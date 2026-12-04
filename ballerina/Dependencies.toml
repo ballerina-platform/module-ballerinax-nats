@@ -10,8 +10,7 @@ distribution-version = "2201.12.0"
 [[package]]
 org = "ballerina"
 name = "constraint"
-version = "1.7.0"
-scope = "testOnly"
+version = "1.7.3"
 dependencies = [
 	{org = "ballerina", name = "jballerina.java"}
 ]
@@ -187,7 +186,7 @@ modules = [
 [[package]]
 org = "ballerinax"
 name = "nats"
-version = "3.3.2"
+version = "3.3.3"
 dependencies = [
 	{org = "ballerina", name = "constraint"},
 	{org = "ballerina", name = "crypto"},
