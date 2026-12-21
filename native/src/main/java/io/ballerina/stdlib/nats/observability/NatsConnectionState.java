@@ -22,6 +22,7 @@ import io.nats.client.ConnectionListener;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import static io.ballerina.stdlib.nats.observability.NatsMetricsUtil.INPROGRESS_INFLIGHT;
 import static io.ballerina.stdlib.nats.observability.NatsMetricsUtil.NONE;
@@ -33,6 +34,9 @@ import static io.ballerina.stdlib.nats.observability.NatsMetricsUtil.STAGE_SETTL
  * State of one NATS connection: whether it is up, and the JetStream messages received over it that are not settled.
  * A JetStream client or listener shares the connection, and so this state, with the {@code nats:Client} it is
  * created from. Closing one of them ends the connection for all.
+ * <p>
+ * Only what happens on this connection is known here. When the server delivers a message again to another member of a
+ * queue group, the message stays in flight here until this connection is closed.
  *
  * @since 3.4.0
  */
@@ -73,6 +77,14 @@ final class NatsConnectionState {
         } else if (event == ConnectionListener.Events.CLOSED) {
             closed();
         }
+    }
+
+    /**
+     * Reads whether the connection is up and records it. A connection event that comes in between has to wait, so it is
+     * recorded after the status it changes.
+     */
+    synchronized void link(BooleanSupplier up) {
+        link(up.getAsBoolean());
     }
 
     synchronized void link(boolean up) {

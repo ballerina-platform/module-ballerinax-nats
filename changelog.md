@@ -7,7 +7,8 @@ This file contains all the notable changes done to the Ballerina NATS package th
 
 - Metrics shared by all event connectors, for the clients and the listeners of core NATS and JetStream: `event_total`, `event_bytes_transferred_total`, `event_databinding_duration_seconds`, `event_inprogress` and `event_links_active`. The `nats_*` metrics are still reported.
 - Distributed tracing. A published message carries the trace context in its headers (`traceparent`, `tracestate`, `baggage`), and the span of the `onMessage`, `onRequest` or `onError` method is a child of the span that published the message. The spans of `requestMessage`, `consumeMessage`, `ack`, `nak` and `inProgress` link to the message they concern. The reply to a request has a span of its own. The headers are left out when the server does not support them, or when the message would be larger than the server allows with them. When a JetStream stream rejects a message as too large with the headers, the message is published once more without them.
-- Published messages are counted by their full subject, and received messages by the subject subscribed to. A subject with an id in it, such as `orders.12345`, is a series of its own when it is published to.
+- Published messages are counted by their full subject, and received messages by the subject subscribed to. A subject with an id in it, such as `orders.12345`, is a series of its own when it is published to. The replies of a listener are counted as `_INBOX.*` or `reply`, because the requesters choose their subjects.
+- `event_inprogress` counts the JetStream messages received over a connection. A message that the server delivers again to another member of a queue group stays counted for the first member until its connection is closed.
 - The tags `module`, `protocol`, `type`, `destination.template` and `host` on the metrics that the runtime reports for the client calls and the service methods.
 
 ### Changed

@@ -56,6 +56,6 @@ public class NatsObserverContext extends ObserverContext {
      * Removes the user name and password, or the token, from a server URL.
      */
     static String withoutCredentials(String url) {
-        return url.replaceFirst("^([A-Za-z][A-Za-z0-9+.-]*://)?[^/]*@", "$1");
+        return url.replaceFirst("^([A-Za-z][A-Za-z0-9+.-]*://)?[^/?#]*@", "$1");
     }
 }

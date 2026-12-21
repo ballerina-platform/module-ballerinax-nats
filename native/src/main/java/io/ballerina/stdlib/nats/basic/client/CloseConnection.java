@@ -35,13 +35,17 @@ public class CloseConnection {
 
     public static Object close(BObject clientObject) {
         Connection connection = (Connection) clientObject.getNativeData(Constants.NATS_CONNECTION);
+        boolean draining = false;
         try {
             connection.close();
+            draining = NatsEventObserver.isStillDraining(connection);
         } catch (InterruptedException e) {
             return Utils.createNatsError("Error while closing the connection", e);
         } finally {
-            NatsEventObserver.of(clientObject).closed();
-            ((NatsMetricsReporter) clientObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
+            if (!draining) {
+                NatsEventObserver.of(clientObject).closed();
+                ((NatsMetricsReporter) clientObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
+            }
         }
         return null;
     }

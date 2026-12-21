@@ -415,7 +415,7 @@ public class DefaultMessageHandler implements MessageHandler {
                 natsConnection.publish(replyTo, headers, content);
                 published = true;
             } finally {
-                observer.published(replyTo, published, content.length);
+                observer.replied(replyTo, published, content.length);
                 NatsTracingUtil.finishSpan(span, !published);
             }
         }

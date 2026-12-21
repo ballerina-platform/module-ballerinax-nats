@@ -36,7 +36,6 @@ import io.opentelemetry.api.trace.StatusCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,9 +54,6 @@ public class NatsTracingUtil {
     private static final String MESSAGE_ID_HEADER = "Nats-Msg-Id";
     private static final String OBJECT_LISTENER = "Listener";
     private static final String ACTION_REPLY = "reply";
-    // "NATS/1.0\r\n" before the headers and "\r\n" after them, and the separators of each header
-    private static final int HEADER_BLOCK_BYTES = 12;
-    private static final int HEADER_ENTRY_BYTES = 4;
 
     /**
      * Adds the server URL and the subject to the span of the client call that is running now.
@@ -219,11 +215,22 @@ public class NatsTracingUtil {
             String serviceName = handlerContext.getServiceName();
             BSpan span = BSpan.start(handlerSpan, serviceName != null ? serviceName : NatsMetricsUtil.MODULE_NATS,
                     operationName(OBJECT_LISTENER, ACTION_REPLY), true);
-            span.addTags(publishTags(observer, replyTo, size));
+            tagReply(span, observer, replyTo, size);
             return span;
         } catch (Throwable t) {
             log.debug("Failed to start the span of a NATS reply", t);
             return null;
+        }
+    }
+
+    // A span that cannot be tagged is still returned, because it has to be finished
+    private static void tagReply(BSpan span, NatsEventObserver observer, String replyTo, int size) {
+        try {
+            Map<String, String> tags = publishTags(observer, replyTo, size);
+            tags.put(NatsEventObserverContext.TAG_DESTINATION_TEMPLATE, NatsEventObserver.replyTemplate(replyTo));
+            span.addTags(tags);
+        } catch (Throwable t) {
+            log.debug("Failed to tag the span of a NATS reply", t);
         }
     }
 
@@ -250,27 +257,30 @@ public class NatsTracingUtil {
             return null;
         }
         Headers headers = new Headers();
-        long total = (long) size + HEADER_BLOCK_BYTES;
-        for (Map.Entry<String, String> entry : traceContext.entrySet()) {
-            headers.put(entry.getKey(), entry.getValue());
-            total += entry.getKey().length() + entry.getValue().getBytes(StandardCharsets.UTF_8).length
-                    + HEADER_ENTRY_BYTES;
-        }
-        return maxPayload > 0 && total > maxPayload ? null : headers;
+        traceContext.forEach((key, value) -> headers.put(key, value));
+        return maxPayload > 0 && (long) size + headers.serializedLength() > maxPayload ? null : headers;
     }
 
     public static void finishSpan(BSpan span, boolean failed) {
         if (span == null) {
             return;
         }
+        if (failed) {
+            tagError(span);
+        }
         try {
-            if (failed) {
-                span.addTag(ObservabilityConstants.TAG_KEY_ERROR, ObservabilityConstants.TAG_TRUE_VALUE);
-                span.setStatus(StatusCode.ERROR);
-            }
             span.finishSpan();
         } catch (Throwable t) {
             log.debug("Failed to finish a NATS span", t);
+        }
+    }
+
+    private static void tagError(BSpan span) {
+        try {
+            span.addTag(ObservabilityConstants.TAG_KEY_ERROR, ObservabilityConstants.TAG_TRUE_VALUE);
+            span.setStatus(StatusCode.ERROR);
+        } catch (Throwable t) {
+            log.debug("Failed to mark a NATS span as failed", t);
         }
     }
 

@@ -71,7 +71,7 @@ public class ObservabilityFailureTest {
         // Neither the metrics nor the span of the call work
         MessageUtils.ack(BROKEN_ENVIRONMENT, caller);
         Assert.assertEquals(acks[0], 1);
-        // The bookkeeping stays right, so the metrics are right again once they work
+        // The connector still knows what is settled, and does not settle it again when it closes
         Assert.assertEquals(observer.inflight(), 0);
         ObservabilityTestSupport.failMetrics(false);
         observer.closed();
@@ -154,6 +154,12 @@ public class ObservabilityFailureTest {
         NatsTracingUtil.traceConsume(BROKEN_ENVIRONMENT, observer, message, "orders", delivery);
         NatsTracingUtil.traceSettlement(BROKEN_ENVIRONMENT, observer, delivery, "accepted", false);
         NatsTracingUtil.finishSpan(ObservabilityTestSupport.brokenSpan(), true);
+        Assert.assertEquals(ObservabilityTestSupport.brokenSpansEnded(), 1, "a span that cannot be tagged stays open");
+        ObserverContext handler = ObservabilityTestSupport.contextOf(
+                ObservabilityTestSupport.startSpan("handler"), null);
+        handler.setServiceName("broken");
+        NatsTracingUtil.finishSpan(NatsTracingUtil.startReplySpan(handler, observer, "reply", 5), false);
+        Assert.assertEquals(ObservabilityTestSupport.brokenSpansEnded(), 2, "a reply that cannot be tagged stays open");
         // The context of a handler takes a broken span as well
         ObserverContext context = NatsTracingUtil.handlerContext(observer, null, message, "orders", null, "onMessage",
                 delivery);

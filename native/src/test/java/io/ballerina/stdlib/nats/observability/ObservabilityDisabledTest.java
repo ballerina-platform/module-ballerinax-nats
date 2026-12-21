@@ -69,12 +69,14 @@ public class ObservabilityDisabledTest {
         NatsEventObserver observer = NatsEventObserver.attach(client, "client", "nats://localhost:4222", "_INBOX.");
         Assert.assertSame(NatsEventObserver.of(client), observer);
         Assert.assertFalse(observer.isEnabled());
-        // Nothing listens to the connection either: this one fails every call
+        List<String> connectionCalls = new ArrayList<>();
         Connection connection = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, (proxy, method, args) -> {
-                    throw new AssertionError("the observer called " + method.getName());
+                    connectionCalls.add(method.getName());
+                    return null;
                 });
         observer.connected(connection);
+        Assert.assertEquals(connectionCalls, List.of(), "nothing should follow the connection");
         Assert.assertNull(observer.delivered(null, "orders", null, "onMessage"));
         Assert.assertNull(NatsTracingUtil.handlerContext(observer, null, null, "orders", null, "onMessage", null));
         observer.closedAfter(null);

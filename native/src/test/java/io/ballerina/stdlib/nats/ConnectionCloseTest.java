@@ -51,14 +51,22 @@ public class ConnectionCloseTest {
     }
 
     private static Connection connection(CompletableFuture<Boolean> drained) {
+        boolean[] closing = {false, false};
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "getConnectedUrl" -> "nats://localhost:4222";
-                    case "getStatus" -> Connection.Status.CONNECTED;
+                    // Like the NATS client, which leaves closing to the drain once there is one
+                    case "getStatus" -> (closing[1] ? drained.isDone() : closing[0]) ? Connection.Status.CLOSED
+                            : Connection.Status.CONNECTED;
+                    case "close" -> {
+                        closing[0] = true;
+                        yield null;
+                    }
                     case "drain" -> {
                         if (drained == null) {
                             throw new IllegalStateException("Connection is Draining");
                         }
+                        closing[1] = true;
                         yield drained;
                     }
                     default -> null;
@@ -151,6 +159,30 @@ public class ConnectionCloseTest {
         assertOpen();
         // A drain that fails ends the connection as well
         drained.completeExceptionally(new TimeoutException());
+        assertClosed();
+    }
+
+    // A handler may still settle its message, so closing during a drain must not count it as released
+    @Test
+    public void testCloseDuringADrain() {
+        CompletableFuture<Boolean> drained = new CompletableFuture<>();
+        BObject client = connected(NatsMetricsUtil.TYPE_CLIENT, drained);
+        BObject listener = ObservabilityTestSupport.object();
+        io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.streamListenerInit(listener, client);
+        io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.gracefulStop(listener);
+        Assert.assertNull(CloseConnection.close(client));
+        Assert.assertNull(io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.immediateStop(listener));
+        assertOpen();
+        drained.complete(true);
+        assertClosed();
+
+        reset();
+        drained = new CompletableFuture<>();
+        BObject core = connected(NatsMetricsUtil.TYPE_LISTENER, drained);
+        io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core);
+        io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.immediateStop(core);
+        assertOpen();
+        drained.complete(true);
         assertClosed();
     }
 

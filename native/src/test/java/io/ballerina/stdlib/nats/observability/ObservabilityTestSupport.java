@@ -79,6 +79,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.function.ToDoubleFunction;
 
@@ -92,6 +94,9 @@ public final class ObservabilityTestSupport {
     private static final Module NATS_MODULE = new Module("ballerinax", "nats", "3");
     private static final InMemorySpanExporter SPANS = InMemorySpanExporter.create();
     private static volatile boolean metricsFail = false;
+    // Recorded and not thrown: the connector contains every failure of its observability code, assertion errors too
+    private static final List<String> STRAND_WRITES = new CopyOnWriteArrayList<>();
+    private static final AtomicInteger BROKEN_SPANS_ENDED = new AtomicInteger();
 
     static {
         // The runtime reads its configuration once, so this has to come before any other use of it
@@ -124,12 +129,16 @@ public final class ObservabilityTestSupport {
         });
     }
 
-    // Its spans can be started, and fail at everything else
+    // Its spans can be started and ended, and fail at everything else
     private static Tracer brokenTracer() {
         SpanBuilder builder = (SpanBuilder) Proxy.newProxyInstance(SpanBuilder.class.getClassLoader(),
                 new Class<?>[]{SpanBuilder.class}, (proxy, method, args) -> method.getName().equals("startSpan")
                         ? Proxy.newProxyInstance(Span.class.getClassLoader(), new Class<?>[]{Span.class},
                                 (span, spanMethod, spanArgs) -> {
+                                    if (spanMethod.getName().equals("end")) {
+                                        BROKEN_SPANS_ENDED.incrementAndGet();
+                                        return null;
+                                    }
                                     throw new IllegalStateException("the tracer fails");
                                 }) : proxy);
         return name -> builder;
@@ -156,6 +165,8 @@ public final class ObservabilityTestSupport {
             metric.unregister();
         }
         SPANS.reset();
+        STRAND_WRITES.clear();
+        BROKEN_SPANS_ENDED.set(0);
     }
 
     /**
@@ -166,10 +177,21 @@ public final class ObservabilityTestSupport {
     }
 
     /**
-     * A span that the tracer fails to tag and to finish.
+     * A span that can be ended, but fails at everything else.
      */
     public static BSpan brokenSpan() {
         return BSpan.start("broken", "broken", true);
+    }
+
+    public static int brokenSpansEnded() {
+        return BROKEN_SPANS_ENDED.get();
+    }
+
+    /**
+     * Returns the keys the connector has set on a strand.
+     */
+    public static List<String> strandWrites() {
+        return STRAND_WRITES;
     }
 
     /**
@@ -253,6 +275,10 @@ public final class ObservabilityTestSupport {
     public static SpanData finished(String name) {
         return SPANS.getFinishedSpanItems().stream().filter(span -> span.getName().equals(name)).findFirst()
                 .orElseThrow(() -> new AssertionError("no finished span " + name));
+    }
+
+    public static List<SpanData> finishedAll(String name) {
+        return SPANS.getFinishedSpanItems().stream().filter(span -> span.getName().equals(name)).toList();
     }
 
     public static String tag(SpanData span, String key) {
@@ -360,7 +386,7 @@ public final class ObservabilityTestSupport {
 
             @Override
             public void setStrandLocal(String key, Object value) {
-                throw new AssertionError("the connector set " + key + " on the strand");
+                STRAND_WRITES.add(key);
             }
 
             @Override

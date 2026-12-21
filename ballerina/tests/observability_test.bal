@@ -333,6 +333,14 @@ function testObservedCoreSpans() {
     test:assertEquals(names, ["obs.core.wild.one", "obs.core.wild.two"]);
 }
 
+isolated function obsReplies() returns float => obsMetricValue("event_total", {
+    "type": "listener",
+    "event.stage": "published",
+    "event.outcome": "success",
+    "server.port": OBS_CORE_PORT,
+    "destination.template": "reply"
+});
+
 Service obsRequestService = @ServiceConfig {
     subject: OBS_REQUEST_SUBJECT
 } service object {
@@ -354,6 +362,8 @@ public type ObsBooleanMessage record {|
 // A request is published, and its reply is published by the listener and received by the client
 @test:Config {groups: [OBS_GROUP]}
 function testObservedRequest() returns error? {
+    // The replies of every listener in this process share a series
+    float replies = obsReplies();
     Client natsClient = check new (DEFAULT_URL, inboxPrefix = "obs-inbox.");
     Listener natsListener = check new (DEFAULT_URL);
     check natsListener.attach(obsRequestService);
@@ -373,13 +383,8 @@ function testObservedRequest() returns error? {
     // Each reply subject has an id of its own, which is no name for a series
     test:assertEquals(obsEvents("obs-inbox.*", "client", "received", "success"), 2);
     test:assertEquals(obsEvents("obs-inbox.*", "client", "received", "skipped", "validation_failed"), 1);
-    test:assertEquals(obsMetricValue("event_total", {
-        "type": "listener",
-        "event.stage": "published",
-        "event.outcome": "success",
-        "server.port": OBS_CORE_PORT,
-        "destination.template": "obs-inbox.*"
-    }), 2.0);
+    test:assertEquals(obsReplies(), replies + 2.0);
+    test:assertFalse(obsHasMetric("event_total", {"type": "listener", "destination.template": "obs-inbox.*"}));
     test:assertTrue(obsHasMetric("event_databinding_duration_seconds", {
         "type": "client",
         "destination.template": "obs-inbox.*",
@@ -400,8 +405,8 @@ function testObservedRequestSpans() {
     test:assertEquals(obsSpansOf("ballerinax/nats/Client:requestMessage", {"destination.name": OBS_REQUEST_SUBJECT})
         .length(), 2);
     test:assertEquals(obsHandlerSpans("onRequest", OBS_REQUEST_SUBJECT).length(), 2);
-    mockextension:Span[] replies = obsSpansOf("ballerinax/nats/Listener:reply",
-            {"destination.template": "obs-inbox.*"});
+    mockextension:Span[] replies = obsSpansOf("ballerinax/nats/Listener:reply", {"destination.template": "reply"})
+        .filter(span => (span.tags["destination.name"] ?: "").startsWith("obs-inbox."));
     test:assertEquals(replies.length(), 2);
     foreach mockextension:Span span in replies {
         test:assertEquals(span.tags["type"], "listener");

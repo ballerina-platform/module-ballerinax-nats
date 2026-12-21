@@ -61,6 +61,10 @@ public class NatsEventObserverTest {
                 {"nats://user:p@ss@broker:4223", "broker", "4223"},
                 {"nats://token@broker", "broker", "4222"},
                 {"nats://a:1,nats://b:2", "a", "1"},
+                {"nats://broker:4223?client=app", "broker", "4223"},
+                {"nats://user:pass@broker:4223?client=user@example.org", "broker", "4223"},
+                {"broker#fragment", "broker", "4222"},
+                {"nats://user:se#cret@broker:4223", "user", "none"},
                 {"nats://[::1]:4223", "::1", "4223"},
                 {"nats://[FE80::1]", "fe80::1", "4222"},
                 {"fe80::1", "fe80::1", "4222"},
@@ -88,6 +92,32 @@ public class NatsEventObserverTest {
         Assert.assertEquals(observer.template("other.dKfAz2N7RFVVkGoSFUp6Bd.end"), "other.*.end");
         // 22 characters as well, but a name
         Assert.assertEquals(observer.template("customerorderprocessed"), "customerorderprocessed");
+    }
+
+    @Test
+    public void testRequestersDoNotDecideHowManySeriesThereAre() {
+        NatsEventObserver observer = observer("listener");
+        for (int i = 0; i < 5; i++) {
+            observer.replied("answers.to." + i, true, 2);
+            observer.replied("_INBOX." + i, i % 2 == 0, 2);
+        }
+        Assert.assertEquals(metric("event_total", "event.stage", "published", "destination.template", "reply"), 5.0);
+        Assert.assertEquals(metric("event_total", "event.outcome", "failure", "destination.template", "_INBOX.*"), 2.0);
+        Assert.assertEquals(metric("event_total"), 10.0);
+        Assert.assertFalse(hasMetric("event_total", "destination.template", "answers.to.1"));
+    }
+
+    @Test
+    public void testStatusIsReadWhileConnectionEventsWait() {
+        NatsConnectionState state = new NatsConnectionState("client", "localhost", "4222");
+        boolean[] locked = {false};
+        state.link(() -> {
+            locked[0] = Thread.holdsLock(state);
+            return true;
+        });
+        Assert.assertTrue(locked[0], "a connection event can come between reading and recording the status");
+        Assert.assertEquals(metric("event_links_active"), 1.0);
+        state.closed();
     }
 
     @Test
@@ -326,6 +356,8 @@ public class NatsEventObserverTest {
         Assert.assertEquals(context.getTag("url").getValue(), "nats://localhost:4222");
         Assert.assertEquals(new NatsObserverContext("producer", null).getTag("url").getValue(), "unknown");
         Assert.assertEquals(NatsObserverContext.withoutCredentials("localhost:4222"), "localhost:4222");
+        Assert.assertEquals(NatsObserverContext.withoutCredentials("nats://broker:4222?client=user@example.org"),
+                "nats://broker:4222?client=user@example.org");
 
         NatsMetricsReporter reporter = new NatsMetricsReporter(connection);
         reporter.reportNewClient();

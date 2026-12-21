@@ -18,7 +18,6 @@
 
 package io.ballerina.stdlib.nats.observability;
 
-import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.observability.ObservabilityConstants;
 import io.ballerina.runtime.observability.ObserverContext;
@@ -33,6 +32,8 @@ import org.testng.Assert;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -90,8 +91,10 @@ public class NatsTracingUtilTest {
     @Test
     public void testHeadersAreLeftOutWhenTheServerWouldNotTakeThem() {
         Map<String, String> context = Map.of(TRACEPARENT, TRACE);
-        // NATS/1.0\r\n, the header with ": " and \r\n, and \r\n
-        int headerBytes = 12 + TRACEPARENT.length() + TRACE.length() + 4;
+        String sent = "NATS/1.0\r\n" + TRACEPARENT + ":" + TRACE + "\r\n\r\n";
+        int headerBytes = sent.length();
+        Assert.assertEquals(new Headers().put(TRACEPARENT, TRACE).getSerialized(),
+                sent.getBytes(StandardCharsets.UTF_8));
         Assert.assertNotNull(NatsTracingUtil.traceHeaders(context, true, 1000, 1000 - headerBytes));
         Assert.assertNull(NatsTracingUtil.traceHeaders(context, true, 1000, 1000 - headerBytes + 1));
         Assert.assertNotNull(NatsTracingUtil.traceHeaders(context, true, -1, Integer.MAX_VALUE));
@@ -247,7 +250,12 @@ public class NatsTracingUtilTest {
         Assert.assertEquals(finished("request").getLinks().get(0).getSpanContext().getSpanId(), span.getSpanId());
 
         Assert.assertNull(NatsTracingUtil.startReplySpan(null, observer("listener"), "reply", 3));
-        Assert.assertNull(NatsTracingUtil.startReplySpan(handler, null, "reply", 3), "a failure was not contained");
+        // The requester chooses the subject of the reply, so only the name of the span has it
+        NatsTracingUtil.finishSpan(NatsTracingUtil.startReplySpan(contextOf(startSpan("other"), null),
+                observer("listener"), "chosen.by.the.requester", 3), false);
+        Assert.assertTrue(ObservabilityTestSupport.finishedAll("ballerinax/nats/Listener:reply").stream()
+                .anyMatch(other -> "reply".equals(tag(other, "destination.template"))
+                        && "chosen.by.the.requester".equals(tag(other, "destination.name"))));
         NatsTracingUtil.traceReply(environment(null), null);
         NatsTracingUtil.finishSpan(null, true);
     }
@@ -268,9 +276,9 @@ public class NatsTracingUtilTest {
         Assert.assertEquals(context.getTag("url").getValue(), "nats://localhost:4222");
         Assert.assertEquals(context.getTag("subject").getValue(), "orders");
 
-        // The environment fails the test if a new context is put on the strand
-        Environment unobserved = environment(null);
-        NatsTracingUtil.traceResourceInvocation(unobserved, client, "orders");
+        // A call that is not observed gets no context: one without a span breaks the next observed call
+        NatsTracingUtil.traceResourceInvocation(environment(null), client, "orders");
+        Assert.assertEquals(ObservabilityTestSupport.strandWrites(), List.of());
     }
 
     @Test

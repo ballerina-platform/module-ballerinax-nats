@@ -65,6 +65,11 @@ public final class NatsEventObserver {
     // The unique ids that NATS clients put in the reply subjects they generate
     private static final Pattern GENERATED_TOKEN =
             Pattern.compile("(?<![^.])(?=[A-Za-z]*[0-9])[0-9A-Za-z]{22}(?![^.])");
+    // The path, the query and the fragment of a URL
+    private static final Pattern AFTER_AUTHORITY = Pattern.compile("[/?#].*");
+    private static final Pattern PORT = Pattern.compile("[0-9]+");
+    // Replies to subjects the requesters choose, which are as many as they like
+    private static final String REPLY_TEMPLATE = "reply";
     private static final NatsEventObserver DISABLED = new NatsEventObserver(false, TYPE_CLIENT, null, null);
 
     private final boolean enabled;
@@ -158,7 +163,7 @@ public final class NatsEventObserver {
         try {
             connection.addConnectionListener((source, event) -> connectionState.on(event));
             // The connection was made before the listener was added, and may already be lost again
-            connectionState.link(connection.getStatus() == Connection.Status.CONNECTED);
+            connectionState.link(() -> connection.getStatus() == Connection.Status.CONNECTED);
         } catch (Throwable t) {
             log.debug("Failed to follow a NATS connection", t);
         }
@@ -175,6 +180,19 @@ public final class NatsEventObserver {
             connectionState.closed();
         } catch (Throwable t) {
             log.debug("Failed to record a closed NATS connection", t);
+        }
+    }
+
+    /**
+     * Returns whether a close call returned while the connection is still being drained. The NATS client then only
+     * waits for a while, and the end of the drain closes the connection. Until then handlers still settle messages.
+     */
+    public static boolean isStillDraining(Connection connection) {
+        try {
+            return connection.getStatus() != Connection.Status.CLOSED;
+        } catch (Throwable t) {
+            log.debug("Failed to read the status of a NATS connection", t);
+            return false;
         }
     }
 
@@ -281,6 +299,13 @@ public final class NatsEventObserver {
     }
 
     /**
+     * Records the reply to a request, or the failure to send it.
+     */
+    public void replied(String replyTo, boolean success, int bytes) {
+        published(replyTemplate(replyTo), success, bytes);
+    }
+
+    /**
      * Records the binding of a payload to its Ballerina type.
      *
      * @param handlerName the handler the payload is for, or {@code none} for the reply to a client's request
@@ -353,6 +378,14 @@ public final class NatsEventObserver {
         return GENERATED_TOKEN.matcher(subject).replaceAll("*");
     }
 
+    /**
+     * Returns the {@code destination.template} of a reply. The requester chooses the subject, so it must not decide how
+     * many series there are.
+     */
+    static String replyTemplate(String replyTo) {
+        return replyTo.startsWith(DEFAULT_INBOX_PREFIX) ? DEFAULT_INBOX_PREFIX + "*" : REPLY_TEMPLATE;
+    }
+
     private NatsEventObserverContext context(String destination) {
         return new NatsEventObserverContext(type, serverAddress, serverPort, template(destination));
     }
@@ -397,17 +430,16 @@ public final class NatsEventObserver {
         if (scheme >= 0) {
             server = server.substring(scheme + 3);
         }
-        int path = server.indexOf('/');
-        if (path >= 0) {
-            server = server.substring(0, path);
-        }
+        server = AFTER_AUTHORITY.matcher(server).replaceFirst("");
         String host = server;
         String port = DEFAULT_PORT;
         int colon = server.lastIndexOf(':');
         // An IPv6 address has colons of its own, so its port only follows the closing bracket
         if (colon > 0 && (server.indexOf(':') == colon || server.charAt(colon - 1) == ']')) {
             host = server.substring(0, colon);
-            port = server.substring(colon + 1);
+            // What is no port can be part of a password, in a URL that the NATS client does not accept
+            String configured = server.substring(colon + 1);
+            port = PORT.matcher(configured).matches() ? configured : NONE;
         }
         if (host.startsWith("[") && host.endsWith("]")) {
             host = host.substring(1, host.length() - 1);
