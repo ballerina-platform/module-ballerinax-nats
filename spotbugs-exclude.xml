@@ -68,4 +68,14 @@
         <Class name="io.ballerina.stdlib.nats.observability.NatsMetricsReporter" />
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
+    <Match>
+        <Class name="io.ballerina.stdlib.nats.connection.ConnectionUtils" />
+        <Or>
+            <Method name="getTrustManagerFactory"/>
+            <Method name="getKeyManagerFactory"/>
+            <Method name="getKeyStore"/>
+            <Method name="buildSslContext"/>
+        </Or>
+        <Bug pattern="THROWS_METHOD_THROWS_CLAUSE_BASIC_EXCEPTION"/>
+    </Match>
 </FindBugsFilter>

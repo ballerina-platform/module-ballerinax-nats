@@ -1,3 +1,5 @@
 [ballerina.observe]
-enabled=true
-provider="noop"
+metricsEnabled = true
+metricsReporter = "none"
+tracingEnabled = true
+tracingProvider = "mock"

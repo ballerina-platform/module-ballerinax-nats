@@ -29,6 +29,9 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
+import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
+import io.ballerina.stdlib.nats.observability.NatsMetricsUtil;
 import io.nats.client.Connection;
 import io.nats.client.Dispatcher;
 import io.nats.client.JetStream;
@@ -42,6 +45,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
@@ -63,6 +67,8 @@ public class ListenerUtils {
             JetStream jetStream = natsConnection.jetStream();
             selfObj.addNativeData(Constants.JET_STREAM, jetStream);
             selfObj.addNativeData(Constants.NATS_CONNECTION, natsConnection);
+            NatsEventObserver.attachToJetStream(selfObj, NatsMetricsUtil.TYPE_LISTENER, natsClientObj);
+            selfObj.addNativeData(Constants.NATS_METRIC_UTIL, natsClientObj.getNativeData(Constants.NATS_METRIC_UTIL));
             ConcurrentHashMap<String, Dispatcher> dispatcherList = new ConcurrentHashMap<>();
             selfObj.addNativeData(Constants.DISPATCHER_LIST, dispatcherList);
             ArrayList<JetStreamSubscription> subscriptionsList = new ArrayList<>();
@@ -133,7 +139,8 @@ public class ListenerUtils {
         JetStreamSubscription streamSubscription;
         try {
             StreamMessageHandler streamMessageHandler =
-                    new StreamMessageHandler(service, runtime, natsConnection.getConnectedUrl(), autoAck);
+                    new StreamMessageHandler(service, runtime, natsConnection.getConnectedUrl(), autoAck,
+                            NatsEventObserver.of(listenerObject), subject, queueName);
             if (queueName != null) {
                 streamSubscription = jetStream.subscribe(subject, queueName, dispatcher, streamMessageHandler, false,
                         null);
@@ -203,6 +210,12 @@ public class ListenerUtils {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return Utils.createNatsError("Listener interrupted while closing NATS connection.", e);
+        } finally {
+            NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+            if (!observer.isDraining()) {
+                observer.closed();
+                ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
+            }
         }
         return null;
     }
@@ -220,12 +233,22 @@ public class ListenerUtils {
             dispatchers.remove(); // avoids a ConcurrentModificationException
         }
 
+        NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+        boolean first = observer.startDraining();
+        CompletableFuture<Boolean> drained = null;
         try {
             // Wait for the drain to succeed, passed 0 to wait forever.
-            natsConnection.drain(Duration.ZERO);
+            drained = natsConnection.drain(Duration.ZERO);
         } catch (InterruptedException | TimeoutException | IllegalStateException e) {
             Thread.currentThread().interrupt();
             return Utils.createNatsError("Error occurred while stopping the listener.", e);
+        } finally {
+            // A second stop can fail while the drain of the first one still goes on
+            if (drained != null || first) {
+                observer.closedAfter(drained);
+                ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL))
+                        .reportClientCloseAfter(drained);
+            }
         }
         return null;
     }

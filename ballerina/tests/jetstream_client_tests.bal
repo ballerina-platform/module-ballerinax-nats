@@ -128,6 +128,8 @@ public function testJetStreamClientAcks() returns error? {
             }
         }
         check jetStreamLis.detach(onNakService);
+        // The service gives the message back each time it gets it, so it would be delivered for ever
+        check jetStreamClient->deleteStream("jsacks1");
         if timeoutInSeconds == 0 {
             test:assertFail("Failed to receive the message for 2 minutes.");
         }

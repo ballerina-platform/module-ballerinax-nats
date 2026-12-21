@@ -649,7 +649,9 @@ public isolated function testRequestMessage1() {
              reqClient->requestMessage({ content: message.toBytes(), subject: ON_REQUEST_TIMEOUT_SUBJECT}, 2);
     if replyMessage is error {
         string errorMessage = "Error while requesting message to subject nats-on-req-timeout. ";
-        test:assertEquals(replyMessage.message(), errorMessage, msg = "Error message mismatch.");
+        // Java 25 adds the name of the call that failed to the message
+        test:assertTrue(replyMessage.message() == errorMessage || replyMessage.message() == errorMessage + "get",
+                msg = "Error message mismatch: " + replyMessage.message());
     } else {
         test:assertFail("Expected request timeout.");
     }

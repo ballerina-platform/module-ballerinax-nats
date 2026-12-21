@@ -53,6 +53,8 @@ public class NatsObservabilityConstants {
 
     public static final String UNKNOWN = "unknown";
 
+    static final int MAX_TRACKED_MESSAGES = 10000;
+
     private NatsObservabilityConstants() {
     }
 }

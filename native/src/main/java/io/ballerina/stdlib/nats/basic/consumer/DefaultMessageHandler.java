@@ -25,7 +25,6 @@ import io.ballerina.runtime.api.types.IntersectionType;
 import io.ballerina.runtime.api.types.MethodType;
 import io.ballerina.runtime.api.types.ObjectType;
 import io.ballerina.runtime.api.types.Parameter;
-import io.ballerina.runtime.api.types.PredefinedTypes;
 import io.ballerina.runtime.api.types.RecordType;
 import io.ballerina.runtime.api.types.Type;
 import io.ballerina.runtime.api.types.TypeTags;
@@ -37,16 +36,21 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.observability.ObservabilityConstants;
-import io.ballerina.runtime.observability.ObserveUtils;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.runtime.observability.tracer.BSpan;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Handler;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
+import io.ballerina.stdlib.nats.observability.NatsMetricsUtil;
 import io.ballerina.stdlib.nats.observability.NatsObservabilityConstants;
-import io.ballerina.stdlib.nats.observability.NatsObserverContext;
+import io.ballerina.stdlib.nats.observability.NatsTracingUtil;
 import io.nats.client.Connection;
 import io.nats.client.Message;
 import io.nats.client.MessageHandler;
+import io.nats.client.Subscription;
+import io.nats.client.impl.Headers;
 import org.ballerinalang.langlib.value.CloneReadOnly;
 
 import java.util.HashMap;
@@ -80,6 +84,7 @@ public class DefaultMessageHandler implements MessageHandler {
     private final NatsMetricsReporter natsMetricsReporter;
     private final Connection natsConnection;
     private final BObject listenerObj;
+    private final NatsEventObserver observer;
 
     DefaultMessageHandler(BObject serviceObject, Runtime runtime, Connection natsConnection,
                           NatsMetricsReporter natsMetricsReporter, BObject listenerObj) {
@@ -89,6 +94,7 @@ public class DefaultMessageHandler implements MessageHandler {
         this.natsMetricsReporter = natsMetricsReporter;
         this.natsConnection = natsConnection;
         this.listenerObj = listenerObj;
+        this.observer = NatsEventObserver.of(listenerObj);
     }
 
     /**
@@ -97,16 +103,18 @@ public class DefaultMessageHandler implements MessageHandler {
     @Override
     public void onMessage(Message message) {
         natsMetricsReporter.reportConsume(message.getSubject(), message.getData().length);
+        observer.received(destinationOf(message), queueOf(message), message.getData().length);
         String replyTo = message.getReplyTo();
         String subject = message.getSubject();
         try {
             if (replyTo != null && getAttachedFunctionType(serviceObject,
                     Constants.ON_REQUEST_RESOURCE) != null) {
                 // If replyTo subject is there and the user has written the onRequest function implementation:
-                dispatchOnRequest(subject, replyTo, message.getData());
+                dispatchOnRequest(message);
             } else {
                 // Default onMessage behavior
-                dispatchOnMessage(subject, replyTo, message.getData());
+                recordMissingHandler(message);
+                dispatchOnMessage(message);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -115,18 +123,36 @@ public class DefaultMessageHandler implements MessageHandler {
         }
     }
 
+    // A service with only an onRequest method has none for a message that asks for no reply
+    private void recordMissingHandler(Message message) {
+        if (getAttachedFunctionType(serviceObject, Constants.ON_MESSAGE_RESOURCE) == null) {
+            observer.skipped(destinationOf(message), queueOf(message), NatsMetricsUtil.REASON_NO_HANDLER_MATCHED);
+        }
+    }
+
+    // The subject subscribed to. It may have wildcards, so there are fewer of them than of message subjects.
+    private static String destinationOf(Message message) {
+        Subscription subscription = message.getSubscription();
+        return subscription == null || subscription.getSubject() == null ? message.getSubject()
+                : subscription.getSubject();
+    }
+
+    private static String queueOf(Message message) {
+        Subscription subscription = message.getSubscription();
+        return subscription == null ? null : subscription.getQueueName();
+    }
+
     /**
      * Dispatch only the message to the onMessage resource.
      */
-    private void dispatchOnRequest(String subject, String replyTo, byte[] data)
-            throws InterruptedException {
+    private void dispatchOnRequest(Message message) throws InterruptedException {
         MethodType methodType = getAttachedFunctionType(this.serviceObject, Constants.ON_REQUEST_RESOURCE);
         try {
-            Object[] arguments = getResourceArguments(data, replyTo, subject, methodType);
-            executeOnRequestResource(subject, replyTo, arguments);
+            Object[] arguments = bindArguments(message, methodType, Constants.ON_REQUEST_RESOURCE);
+            executeOnRequestResource(message, arguments);
         } catch (BError bError) {
             if (getAttachedFunctionType(serviceObject, Constants.ON_ERROR_RESOURCE) != null) {
-                executeOnErrorResource(subject, replyTo, data, bError);
+                executeOnErrorResource(message, bError);
             }
         }
     }
@@ -134,15 +160,29 @@ public class DefaultMessageHandler implements MessageHandler {
     /**
      * Dispatch only the message to the onMessage resource.
      */
-    private void dispatchOnMessage(String subject, String replyTo, byte[] data) throws InterruptedException {
+    private void dispatchOnMessage(Message message) throws InterruptedException {
         MethodType methodType = getAttachedFunctionType(this.serviceObject, Constants.ON_MESSAGE_RESOURCE);
         try {
-            Object[] arguments = getResourceArguments(data, replyTo, subject, methodType);
-            executeOnMessageResource(subject, replyTo, arguments);
+            Object[] arguments = bindArguments(message, methodType, Constants.ON_MESSAGE_RESOURCE);
+            executeOnMessageResource(message, arguments);
         } catch (BError bError) {
             if (getAttachedFunctionType(serviceObject, Constants.ON_ERROR_RESOURCE) != null) {
-                executeOnErrorResource(subject, replyTo, data, bError);
+                executeOnErrorResource(message, bError);
             }
+        }
+    }
+
+    private Object[] bindArguments(Message message, MethodType methodType, String handlerName) {
+        long startNanos = System.nanoTime();
+        try {
+            Object[] arguments = getResourceArguments(message.getData(), message.getReplyTo(), message.getSubject(),
+                    methodType);
+            observer.bound(destinationOf(message), handlerName, startNanos, null);
+            return arguments;
+        } catch (BError bError) {
+            observer.bound(destinationOf(message), handlerName, startNanos, bError);
+            observer.skipped(destinationOf(message), queueOf(message), NatsMetricsUtil.REASON_VALIDATION_FAILED);
+            throw bError;
         }
     }
 
@@ -159,49 +199,51 @@ public class DefaultMessageHandler implements MessageHandler {
         return function;
     }
 
-    private void executeOnRequestResource(String subject, String replyTo,
-                                          Object... args) {
-        executeResource(Constants.ON_REQUEST_RESOURCE, new ResponseHandler(subject,
-                        natsMetricsReporter, replyTo, this.natsConnection), PredefinedTypes.TYPE_ANYDATA,
-                subject, args);
+    private void executeOnRequestResource(Message message, Object... args) {
+        ObserverContext observerContext = handlerContext(message, Constants.ON_REQUEST_RESOURCE);
+        executeResource(Constants.ON_REQUEST_RESOURCE, new ResponseHandler(message.getSubject(), natsMetricsReporter,
+                message.getReplyTo(), this.natsConnection, observer, observerContext), observerContext, args);
     }
 
-    private void executeOnErrorResource(String subject, String replyTo, byte[] data,
-                                        BError bError) {
+    private void executeOnErrorResource(Message message, BError bError) {
         BMap<BString, Object> msgObj;
-        BArray msgData = ValueCreator.createArrayValue(data);
+        BArray msgData = ValueCreator.createArrayValue(message.getData());
         Map<String, Object> valueMap = new HashMap<>();
         valueMap.put(Constants.MESSAGE_CONTENT, msgData);
-        valueMap.put(Constants.MESSAGE_SUBJECT, StringUtils.fromString(subject));
-        if (replyTo != null) {
-            valueMap.put(Constants.MESSAGE_REPLY_TO, StringUtils.fromString(replyTo));
+        valueMap.put(Constants.MESSAGE_SUBJECT, StringUtils.fromString(message.getSubject()));
+        if (message.getReplyTo() != null) {
+            valueMap.put(Constants.MESSAGE_REPLY_TO, StringUtils.fromString(message.getReplyTo()));
         }
         msgObj = ValueCreator.createReadonlyRecordValue(getModule(),
                 Constants.NATS_MESSAGE_OBJ_NAME, valueMap);
-        ResponseHandler handler = new ResponseHandler(subject, natsMetricsReporter);
+        ResponseHandler handler = new ResponseHandler(message.getSubject(), natsMetricsReporter);
+        ObserverContext observerContext = handlerContext(message, Constants.ON_ERROR_RESOURCE);
+        StrandMetadata metadata = observerContext == null ? null : new StrandMetadata(false,
+                Map.of(ObservabilityConstants.KEY_OBSERVER_CONTEXT, observerContext));
         try {
-            Object result = runtime.callMethod(serviceObject, Constants.ON_ERROR_RESOURCE, null,
-                    msgObj, bError);
+            Object result = Utils.callOnNewThread(() -> runtime.callMethod(serviceObject,
+                    Constants.ON_ERROR_RESOURCE, metadata, msgObj, bError));
             handler.notifySuccess(result);
         } catch (BError bError1) {
             handler.notifyFailure(bError1);
         }
     }
 
-    private void executeOnMessageResource(String subject,
-                                          String replyTo, Object... args) {
-        executeResource(Constants.ON_MESSAGE_RESOURCE, new ResponseHandler(subject,
-                        natsMetricsReporter), PredefinedTypes.TYPE_NULL,
-                replyTo, args);
+    private void executeOnMessageResource(Message message, Object... args) {
+        executeResource(Constants.ON_MESSAGE_RESOURCE, new ResponseHandler(message.getSubject(), natsMetricsReporter),
+                handlerContext(message, Constants.ON_MESSAGE_RESOURCE), args);
     }
 
-    private void executeResource(String function, Handler callback, Type returnType, String subject, Object... args) {
+    private ObserverContext handlerContext(Message message, String handlerName) {
+        return NatsTracingUtil.handlerContext(observer, connectedUrl, message, destinationOf(message),
+                queueOf(message), handlerName, null);
+    }
+
+    private void executeResource(String function, Handler callback, ObserverContext observerContext, Object... args) {
         ObjectType objectType = (ObjectType) TypeUtils.getReferredType(TypeUtils.getType(serviceObject));
         Thread.startVirtualThread(() -> {
             Map<String, Object> properties = Utils.getProperties(function);
-            if (ObserveUtils.isTracingEnabled()) {
-                NatsObserverContext observerContext = new NatsObserverContext(
-                        NatsObservabilityConstants.CONTEXT_CONSUMER, connectedUrl, subject);
+            if (observerContext != null) {
                 properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, observerContext);
             }
             boolean isConcurrentSafe = objectType.isIsolated() && objectType.isIsolated(function);
@@ -333,18 +375,22 @@ public class DefaultMessageHandler implements MessageHandler {
         private final NatsMetricsReporter natsMetricsReporter;
         private String replyTo;
         private Connection natsConnection;
+        private NatsEventObserver observer;
+        private ObserverContext handlerContext;
 
         ResponseHandler(String subject, NatsMetricsReporter natsMetricsReporter) {
             this.subject = subject;
             this.natsMetricsReporter = natsMetricsReporter;
         }
 
-        ResponseHandler(String subject, NatsMetricsReporter natsMetricsReporter,
-                         String replyTo, Connection natsConnection) {
+        ResponseHandler(String subject, NatsMetricsReporter natsMetricsReporter, String replyTo,
+                        Connection natsConnection, NatsEventObserver observer, ObserverContext handlerContext) {
             this.subject = subject;
             this.natsMetricsReporter = natsMetricsReporter;
             this.replyTo = replyTo;
             this.natsConnection = natsConnection;
+            this.observer = observer;
+            this.handlerContext = handlerContext;
         }
 
         /**
@@ -355,9 +401,23 @@ public class DefaultMessageHandler implements MessageHandler {
             if (obj instanceof BError) {
                 ((BError) obj).printStackTrace();
             } else if (replyTo != null) {
-                natsConnection.publish(replyTo, Utils.convertDataIntoByteArray(obj, TypeUtils.getType(obj)));
+                reply(Utils.convertDataIntoByteArray(obj, TypeUtils.getType(obj)));
             }
             natsMetricsReporter.reportDelivery(subject);
+        }
+
+        // No Ballerina call covers the reply, so the connector traces it itself
+        private void reply(byte[] content) {
+            BSpan span = NatsTracingUtil.startReplySpan(handlerContext, observer, replyTo, content.length);
+            Headers headers = NatsTracingUtil.traceHeaders(span, natsConnection, content.length);
+            boolean published = false;
+            try {
+                natsConnection.publish(replyTo, headers, content);
+                published = true;
+            } finally {
+                observer.replied(replyTo, published, content.length);
+                NatsTracingUtil.finishSpan(span, !published);
+            }
         }
 
         /**

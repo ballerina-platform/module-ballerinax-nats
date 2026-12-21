@@ -24,7 +24,6 @@ import io.ballerina.runtime.api.creators.ValueCreator;
 import io.ballerina.runtime.api.types.MethodType;
 import io.ballerina.runtime.api.types.ObjectType;
 import io.ballerina.runtime.api.types.Parameter;
-import io.ballerina.runtime.api.types.Type;
 import io.ballerina.runtime.api.types.TypeTags;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.utils.TypeUtils;
@@ -33,11 +32,12 @@ import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.observability.ObservabilityConstants;
-import io.ballerina.runtime.observability.ObserveUtils;
+import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
-import io.ballerina.stdlib.nats.observability.NatsObservabilityConstants;
-import io.ballerina.stdlib.nats.observability.NatsObserverContext;
+import io.ballerina.stdlib.nats.observability.NatsDelivery;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
+import io.ballerina.stdlib.nats.observability.NatsTracingUtil;
 import io.nats.client.Message;
 import io.nats.client.MessageHandler;
 
@@ -53,12 +53,19 @@ public class StreamMessageHandler implements MessageHandler {
     private final Runtime runtime;
     private final String connectedUrl;
     private final boolean autoAck;
+    private final NatsEventObserver observer;
+    private final String destination;
+    private final String queueName;
 
-    public StreamMessageHandler(BObject service, Runtime runtime, String connectedUrl, boolean autoAck) {
+    public StreamMessageHandler(BObject service, Runtime runtime, String connectedUrl, boolean autoAck,
+                                NatsEventObserver observer, String destination, String queueName) {
         this.service = service;
         this.runtime = runtime;
         this.autoAck = autoAck;
         this.connectedUrl = connectedUrl;
+        this.observer = observer;
+        this.destination = destination;
+        this.queueName = queueName;
     }
 
     /**
@@ -66,6 +73,7 @@ public class StreamMessageHandler implements MessageHandler {
      */
     @Override
     public void onMessage(Message msg) {
+        NatsDelivery delivery = observer.delivered(msg, destination, queueName, Constants.ON_MESSAGE_RESOURCE);
         BMap<BString, Object> msgRecord = ValueCreator.createRecordValue(Utils.getModule(), Constants.STREAM_MESSAGE);
         Object[] msgRecordValues = new Object[2];
 
@@ -77,9 +85,12 @@ public class StreamMessageHandler implements MessageHandler {
         BObject callerObj = ValueCreator.createObjectValue(Utils.getModule(), Constants.STREAM_CALLER);
         callerObj.addNativeData(Constants.JET_STREAM_MESSAGE, msg);
         callerObj.addNativeData(Constants.JET_STREAM_AUTO_ACK, autoAck);
+        callerObj.addNativeData(NatsEventObserver.NATIVE_DATA_KEY, observer);
+        if (delivery != null) {
+            callerObj.addNativeData(NatsDelivery.NATIVE_DATA_KEY, delivery);
+        }
 
         MethodType onMessageResource = getAttachedFunctionType(service, "onMessage");
-        Type returnType = onMessageResource.getReturnType();
         Parameter[] parameters = onMessageResource.getParameters();
         if (parameters.length == 1) {
             Object[] args1 = new Object[1];
@@ -88,7 +99,7 @@ public class StreamMessageHandler implements MessageHandler {
             } else {
                 args1[0] = populatedMsgRecord;
             }
-            dispatch(args1, msg.getSubject(), returnType);
+            executeResource(msg, delivery, args1);
         } else if (parameters.length == 2) {
             Object[] args2 = new Object[2];
             if (parameters[0].type.getTag() == TypeTags.INTERSECTION_TAG) {
@@ -97,7 +108,7 @@ public class StreamMessageHandler implements MessageHandler {
                 args2[0] = populatedMsgRecord;
             }
             args2[1] = callerObj;
-            dispatch(args2, msg.getSubject(), returnType);
+            executeResource(msg, delivery, args2);
         } else {
             throw Utils.createNatsError("Invalid remote function signature.");
         }
@@ -110,24 +121,21 @@ public class StreamMessageHandler implements MessageHandler {
         return ValueCreator.createReadonlyRecordValue(Utils.getModule(), Constants.STREAM_MESSAGE, valueMap);
     }
 
-    private void dispatch(Object[] args, String subject, Type returnType) {
-        executeResource(subject, args, returnType);
-    }
-
-    private void executeResource(String subject, Object[] args, Type returnType) {
+    private void executeResource(Message msg, NatsDelivery delivery, Object[] args) {
         ObjectType objectType = (ObjectType) TypeUtils.getReferredType(TypeUtils.getType(service));
+        ObserverContext observerContext = NatsTracingUtil.handlerContext(observer, connectedUrl, msg, destination,
+                queueName, Constants.ON_MESSAGE_RESOURCE, delivery);
         Map<String, Object> properties = null;
-        if (ObserveUtils.isTracingEnabled()) {
+        if (observerContext != null) {
             properties = new HashMap<>();
-            NatsObserverContext observerContext = new NatsObserverContext(NatsObservabilityConstants.CONTEXT_CONSUMER,
-                    connectedUrl, subject);
             properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, observerContext);
         }
         try {
             boolean isConcurrentSafe = objectType.isIsolated() &&
                     objectType.isIsolated(Constants.ON_MESSAGE_RESOURCE);
-            Object result = runtime.callMethod(service, Constants.ON_MESSAGE_RESOURCE,
-                    new StrandMetadata(isConcurrentSafe, properties), args);
+            StrandMetadata metadata = new StrandMetadata(isConcurrentSafe, properties);
+            Object result = Utils.callOnNewThread(() -> runtime.callMethod(service, Constants.ON_MESSAGE_RESOURCE,
+                    metadata, args));
             if (result instanceof BError) {
                 ((BError) result).printStackTrace();
             }

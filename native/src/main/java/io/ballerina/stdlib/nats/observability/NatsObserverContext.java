@@ -34,12 +34,28 @@ public class NatsObserverContext extends ObserverContext {
 
     NatsObserverContext(String context, String url) {
         this(context);
-        addTag(NatsObservabilityConstants.TAG_URL, url);
+        addTag(NatsObservabilityConstants.TAG_URL, urlTag(url));
     }
 
     public NatsObserverContext(String context, String url, String subject) {
-        this(context, url);
-        addTag(NatsObservabilityConstants.TAG_SUBJECT, subject);
+        this(context);
+        addServerTags(this, url, subject);
     }
 
+    static void addServerTags(ObserverContext observerContext, String url, String subject) {
+        observerContext.addTag(NatsObservabilityConstants.TAG_URL, urlTag(url));
+        observerContext.addTag(NatsObservabilityConstants.TAG_SUBJECT, subject);
+    }
+
+    // The NATS client has no URL once the connection is closed
+    private static String urlTag(String url) {
+        return url == null ? NatsObservabilityConstants.UNKNOWN : withoutCredentials(url);
+    }
+
+    /**
+     * Removes the user name and password, or the token, from a server URL.
+     */
+    static String withoutCredentials(String url) {
+        return url.replaceFirst("^([A-Za-z][A-Za-z0-9+.-]*://)?[^/?#]*@", "$1");
+    }
 }
