@@ -102,10 +102,14 @@ final class NatsConnectionState {
     }
 
     /**
-     * Records that the connection is being drained. The end of the drain closes it.
+     * Records that the connection is about to be drained. The end of the drain closes it.
+     *
+     * @return whether this is the first drain, whose failure closes the connection
      */
-    synchronized void draining() {
+    synchronized boolean startDraining() {
+        boolean first = !draining;
         draining = true;
+        return first;
     }
 
     synchronized boolean isDraining() {

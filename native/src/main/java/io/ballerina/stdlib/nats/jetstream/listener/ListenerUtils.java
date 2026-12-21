@@ -233,6 +233,8 @@ public class ListenerUtils {
             dispatchers.remove(); // avoids a ConcurrentModificationException
         }
 
+        NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+        boolean first = observer.startDraining();
         CompletableFuture<Boolean> drained = null;
         try {
             // Wait for the drain to succeed, passed 0 to wait forever.
@@ -241,9 +243,8 @@ public class ListenerUtils {
             Thread.currentThread().interrupt();
             return Utils.createNatsError("Error occurred while stopping the listener.", e);
         } finally {
-            NatsEventObserver observer = NatsEventObserver.of(listenerObject);
             // A second stop can fail while the drain of the first one still goes on
-            if (drained != null || !observer.isDraining()) {
+            if (drained != null || first) {
                 observer.closedAfter(drained);
                 ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL))
                         .reportClientCloseAfter(drained);

@@ -106,6 +106,8 @@ public class ListenerUtils {
                         .getNativeData(Constants.BASIC_SUBSCRIPTION_LIST);
         natsMetricsReporter.reportBulkUnsubscription(subscriptionsList);
 
+        NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+        boolean first = observer.startDraining();
         CompletableFuture<Boolean> drained = null;
         try {
             // Wait for the drain to succeed, passed 0 to wait forever.
@@ -124,9 +126,8 @@ public class ListenerUtils {
                     NatsObservabilityConstants.ERROR_TYPE_CLOSE);
             return Utils.createNatsError("Connection is already closed.", e);
         } finally {
-            NatsEventObserver observer = NatsEventObserver.of(listenerObject);
             // A second stop can fail while the drain of the first one still goes on
-            if (drained != null || !observer.isDraining()) {
+            if (drained != null || first) {
                 observer.closedAfter(drained);
                 natsMetricsReporter.reportClientCloseAfter(drained);
             }

@@ -184,6 +184,16 @@ public final class NatsEventObserver {
     }
 
     /**
+     * Records that the connection is about to be drained. This comes before the drain, which first waits for the server
+     * and only then returns, so that a close call in the meantime knows of it.
+     *
+     * @return whether to record the close when draining fails: the failure of a later drain does not end the first one
+     */
+    public boolean startDraining() {
+        return !enabled || connectionState.startDraining();
+    }
+
+    /**
      * Returns whether the connection is being drained. A close call then only waits for a while, and may be
      * interrupted, but the end of the drain closes the connection. Until then handlers still settle messages.
      */
@@ -203,7 +213,6 @@ public final class NatsEventObserver {
         if (drained == null) {
             closed();
         } else {
-            connectionState.draining();
             drained.whenComplete((result, error) -> closed());
         }
     }

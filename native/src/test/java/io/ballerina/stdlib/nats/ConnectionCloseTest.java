@@ -46,8 +46,12 @@ import static io.ballerina.stdlib.nats.observability.ObservabilityTestSupport.me
  */
 public class ConnectionCloseTest {
 
+    // Runs while a drain waits for the server, before it returns
+    private static Runnable whileDrainStarts = () -> { };
+
     @BeforeMethod
     public void reset() {
+        whileDrainStarts = () -> { };
         ObservabilityTestSupport.reset();
     }
 
@@ -71,6 +75,7 @@ public class ConnectionCloseTest {
                             throw new IllegalStateException("Connection is Draining");
                         }
                         closing[1] = true;
+                        whileDrainStarts.run();
                         yield drained;
                     }
                     default -> null;
@@ -212,6 +217,37 @@ public class ConnectionCloseTest {
         io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core);
         assertInterrupted(() -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.immediateStop(core));
         assertInterrupted(() -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core));
+        assertOpen();
+        coreDrained.complete(true);
+        assertClosed();
+    }
+
+    // The NATS client is draining before its drain call returns, and another thread may close the connection by then
+    @Test
+    public void testInterruptedCloseWhileADrainStarts() {
+        ObservabilityTestSupport.loadModule();
+        CompletableFuture<Boolean> drained = new CompletableFuture<>();
+        BObject client = connected(NatsMetricsUtil.TYPE_CLIENT, drained);
+        BObject jetStream = ObservabilityTestSupport.object();
+        io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.streamListenerInit(jetStream, client);
+        boolean[] closedMeanwhile = {false};
+        whileDrainStarts = () -> CompletableFuture.runAsync(() -> {
+            assertInterrupted(() -> CloseConnection.close(client));
+            assertOpen();
+            closedMeanwhile[0] = true;
+        }).join();
+        Assert.assertNull(io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.gracefulStop(jetStream));
+        Assert.assertTrue(closedMeanwhile[0]);
+        assertOpen();
+        drained.complete(true);
+        assertClosed();
+
+        reset();
+        CompletableFuture<Boolean> coreDrained = new CompletableFuture<>();
+        BObject core = connected(NatsMetricsUtil.TYPE_LISTENER, coreDrained);
+        whileDrainStarts = () -> CompletableFuture.runAsync(() -> assertInterrupted(
+                () -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.immediateStop(core))).join();
+        Assert.assertNull(io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core));
         assertOpen();
         coreDrained.complete(true);
         assertClosed();
