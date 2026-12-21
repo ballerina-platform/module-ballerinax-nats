@@ -21,6 +21,7 @@ package io.ballerina.stdlib.nats.basic.client;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
 import io.nats.client.Connection;
 
@@ -38,8 +39,10 @@ public class CloseConnection {
             connection.close();
         } catch (InterruptedException e) {
             return Utils.createNatsError("Error while closing the connection", e);
+        } finally {
+            NatsEventObserver.of(clientObject).closed();
+            ((NatsMetricsReporter) clientObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
         }
-        ((NatsMetricsReporter) clientObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
         return null;
     }
 }

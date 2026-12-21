@@ -25,7 +25,9 @@ import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
 import io.ballerina.stdlib.nats.connection.ConnectionUtils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
+import io.ballerina.stdlib.nats.observability.NatsMetricsUtil;
 import io.nats.client.Connection;
 
 import static io.ballerina.stdlib.nats.Constants.CONSTRAINT_VALIDATION;
@@ -39,12 +41,15 @@ public class Init {
 
     public static Object clientInit(BObject clientObj, Object url, BMap<BString, Object> connectionConfig) {
         Connection natsConnection;
+        NatsEventObserver observer = NatsEventObserver.attach(clientObj, NatsMetricsUtil.TYPE_CLIENT, url,
+                connectionConfig.getStringValue(ConnectionUtils.INBOX_PREFIX).getValue());
         try {
             natsConnection = ConnectionUtils.getNatsConnection(url, connectionConfig);
         } catch (Exception e) {
             String errorMsg = "error occurred while setting up the connection.";
             return Utils.createNatsError(errorMsg, e);
         }
+        observer.connected(natsConnection);
         clientObj.addNativeData(Constants.NATS_METRIC_UTIL, new NatsMetricsReporter(natsConnection));
         clientObj.addNativeData(Constants.NATS_CONNECTION, natsConnection);
         clientObj.addNativeData(CONSTRAINT_VALIDATION,

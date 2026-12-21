@@ -43,6 +43,8 @@ import io.ballerina.stdlib.constraint.Constraints;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static io.ballerina.runtime.api.types.TypeTags.ANYDATA_TAG;
 import static io.ballerina.runtime.api.types.TypeTags.ARRAY_TAG;
@@ -200,5 +202,46 @@ public class Utils {
         properties.put("moduleVersion", getModule().getMajorVersion());
         properties.put("parentFunctionName", resourceName);
         return properties;
+    }
+
+    /**
+     * Calls a service method from a new virtual thread and waits for it, so messages are still handled in order. When
+     * the method is called from the same thread again and again, the runtime only uses the observer context of the
+     * first call, and the spans of later messages lose their publisher and their tags.
+     *
+     * @return what the method returned; what it throws is thrown unchanged
+     */
+    public static Object callOnNewThread(Supplier<Object> call) {
+        AtomicReference<Object> result = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = Thread.ofVirtual().name("nats-listener-call").start(() -> {
+            try {
+                result.set(call.get());
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        boolean interrupted = false;
+        while (true) {
+            try {
+                thread.join();
+                break;
+            } catch (InterruptedException e) {
+                // The NATS client interrupts its dispatcher when it stops, but the handler still owns the message
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (failure.get() != null) {
+            throwUnchanged(failure.get());
+        }
+        return result.get();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwUnchanged(Throwable throwable) throws T {
+        throw (T) throwable;
     }
 }

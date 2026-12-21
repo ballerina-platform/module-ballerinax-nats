@@ -34,11 +34,14 @@ import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
+import io.ballerina.stdlib.nats.observability.NatsMetricsUtil;
 import io.ballerina.stdlib.nats.observability.NatsObservabilityConstants;
 import io.ballerina.stdlib.nats.observability.NatsTracingUtil;
 import io.nats.client.Connection;
 import io.nats.client.Message;
+import io.nats.client.impl.Headers;
 
 import java.math.BigDecimal;
 import java.util.Map;
@@ -66,15 +69,19 @@ public class Request {
                                        Object duration, BTypedesc bTypedesc) {
         String subject = message.getStringValue(StringUtils.fromString(Constants.MESSAGE_SUBJECT)).getValue();
         Object data = message.get(StringUtils.fromString(Constants.MESSAGE_CONTENT));
+        NatsEventObserver observer = NatsEventObserver.of(clientObj);
+        observer.tagRuntimeCall(environment, subject);
         NatsTracingUtil.traceResourceInvocation(environment, clientObj, subject);
         Connection natsConnection = (Connection) clientObj.getNativeData(Constants.NATS_CONNECTION);
         NatsMetricsReporter natsMetricsReporter =
                 (NatsMetricsReporter) clientObj.getNativeData(Constants.NATS_METRIC_UTIL);
         byte[] byteContent = convertDataIntoByteArray(data, TypeUtils.getType(data));
+        Headers headers = NatsTracingUtil.injectTraceContext(environment, observer, natsConnection, subject,
+                byteContent.length);
         try {
             Message reply = environment.yieldAndRun(() -> {
                 Message replyVal;
-                Future<Message> incoming = natsConnection.request(subject, byteContent);
+                Future<Message> incoming = sendRequest(natsConnection, observer, subject, headers, byteContent);
                 natsMetricsReporter.reportRequest(subject, byteContent.length);
                 try {
                     if (TypeUtils.getType(duration).getTag() == TypeTags.DECIMAL_TAG) {
@@ -89,6 +96,36 @@ public class Request {
                     throw Utils.createNatsError("Error while requesting message to subject " + subject + ".", ex);
                 }
             });
+            observer.received(reply.getSubject(), NatsMetricsUtil.NONE, reply.getData().length);
+            NatsTracingUtil.traceReply(environment, reply);
+            BMap<BString, Object> populatedRecord = bindReply(clientObj, observer, reply, bTypedesc);
+            natsMetricsReporter.reportResponse(subject);
+            return populatedRecord;
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            natsMetricsReporter.reportProducerError(subject, NatsObservabilityConstants.ERROR_TYPE_REQUEST);
+            return Utils.createNatsError("Error while requesting message to subject " + subject + ".", ex);
+        } catch (BError bError) {
+            natsMetricsReporter.reportProducerError(subject, NatsObservabilityConstants.ERROR_TYPE_REQUEST);
+            return bError;
+        }
+    }
+
+    private static Future<Message> sendRequest(Connection natsConnection, NatsEventObserver observer, String subject,
+                                               Headers headers, byte[] byteContent) {
+        boolean published = false;
+        try {
+            Future<Message> incoming = natsConnection.request(subject, headers, byteContent);
+            published = true;
+            return incoming;
+        } finally {
+            observer.published(subject, published, byteContent.length);
+        }
+    }
+
+    private static BMap<BString, Object> bindReply(BObject clientObj, NatsEventObserver observer, Message reply,
+                                                   BTypedesc bTypedesc) {
+        long startNanos = System.nanoTime();
+        try {
             RecordType recordType = Utils.getRecordType(bTypedesc);
 
             BMap<BString, Object> msgRecord = ValueCreator.createRecordValue(recordType);
@@ -101,14 +138,12 @@ public class Request {
                     StringUtils.fromString(reply.getReplyTo()));
             boolean constraintValidation = (boolean) clientObj.getNativeData(CONSTRAINT_VALIDATION);
             validateConstraints(populatedRecord, getElementTypeDescFromArrayTypeDesc(bTypedesc), constraintValidation);
-            natsMetricsReporter.reportResponse(subject);
+            observer.bound(reply.getSubject(), NatsMetricsUtil.NONE, startNanos, null);
             return populatedRecord;
-        } catch (IllegalArgumentException | IllegalStateException ex) {
-            natsMetricsReporter.reportProducerError(subject, NatsObservabilityConstants.ERROR_TYPE_REQUEST);
-            return Utils.createNatsError("Error while requesting message to subject " + subject + ".", ex);
         } catch (BError bError) {
-            natsMetricsReporter.reportProducerError(subject, NatsObservabilityConstants.ERROR_TYPE_REQUEST);
-            return bError;
+            observer.bound(reply.getSubject(), NatsMetricsUtil.NONE, startNanos, bError);
+            observer.skipped(reply.getSubject(), NatsMetricsUtil.NONE, NatsMetricsUtil.REASON_VALIDATION_FAILED);
+            throw bError;
         }
     }
 }

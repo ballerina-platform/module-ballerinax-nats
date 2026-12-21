@@ -28,10 +28,12 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
 import io.ballerina.stdlib.nats.observability.NatsObservabilityConstants;
 import io.ballerina.stdlib.nats.observability.NatsTracingUtil;
 import io.nats.client.Connection;
+import io.nats.client.impl.Headers;
 
 
 /**
@@ -46,21 +48,29 @@ public class Publish {
         String subject = message.getStringValue(StringUtils.fromString(Constants.MESSAGE_SUBJECT)).getValue();
         BArray data = message.getArrayValue(StringUtils.fromString(Constants.MESSAGE_CONTENT));
         Object replyTo = message.get(StringUtils.fromString(Constants.MESSAGE_REPLY_TO));
+        NatsEventObserver observer = NatsEventObserver.of(clientObject);
+        observer.tagRuntimeCall(environment, subject);
         NatsTracingUtil.traceResourceInvocation(environment, clientObject, subject);
         Connection natsConnection = (Connection) clientObject.getNativeData(Constants.NATS_CONNECTION);
         NatsMetricsReporter natsMetricsReporter =
                 (NatsMetricsReporter) clientObject.getNativeData(Constants.NATS_METRIC_UTIL);
         byte[] byteContent = data.getBytes();
+        Headers headers = NatsTracingUtil.injectTraceContext(environment, observer, natsConnection, subject,
+                byteContent.length);
+        boolean published = false;
         try {
             if (TypeUtils.getType(replyTo).getTag() == TypeTags.STRING_TAG) {
-                natsConnection.publish(subject, ((BString) replyTo).getValue(), byteContent);
+                natsConnection.publish(subject, ((BString) replyTo).getValue(), headers, byteContent);
             } else {
-                natsConnection.publish(subject, byteContent);
+                natsConnection.publish(subject, headers, byteContent);
             }
+            published = true;
             natsMetricsReporter.reportPublish(subject, byteContent.length);
         } catch (IllegalArgumentException | IllegalStateException ex) {
             natsMetricsReporter.reportProducerError(subject, NatsObservabilityConstants.ERROR_TYPE_PUBLISH);
             return Utils.createNatsError(Constants.PRODUCER_ERROR + subject, ex);
+        } finally {
+            observer.published(subject, published, byteContent.length);
         }
         return null;
     }

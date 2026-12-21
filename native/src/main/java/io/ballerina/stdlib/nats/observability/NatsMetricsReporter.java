@@ -23,8 +23,12 @@ import io.ballerina.runtime.observability.metrics.DefaultMetricRegistry;
 import io.ballerina.runtime.observability.metrics.MetricId;
 import io.ballerina.runtime.observability.metrics.MetricRegistry;
 import io.nats.client.Connection;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Providing metrics functionality to NATS.
@@ -34,10 +38,15 @@ import java.util.ArrayList;
 public class NatsMetricsReporter {
 
     private static final MetricRegistry metricRegistry = DefaultMetricRegistry.getInstance();
+    private static final Logger log = LoggerFactory.getLogger(NatsMetricsReporter.class);
     private final Connection connection;
+    private volatile String lastConnectedUrl;
+    // The URL the connection was counted with, until it is closed. The NATS client may move to another server.
+    private final AtomicReference<String> publisherUrl = new AtomicReference<>();
 
     public NatsMetricsReporter(Connection connection) {
         this.connection = connection;
+        this.lastConnectedUrl = connection.getConnectedUrl();
     }
 
     /**
@@ -47,25 +56,46 @@ public class NatsMetricsReporter {
         if (!ObserveUtils.isMetricsEnabled()) {
             return;
         }
+        String url = connectedUrl();
+        if (!publisherUrl.compareAndSet(null, url)) {
+            return;
+        }
         incrementGauge(
-                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl()),
+                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, url),
                 NatsObservabilityConstants.METRIC_PUBLISHERS[0],
                 NatsObservabilityConstants.METRIC_PUBLISHERS[1]);
 
     }
 
     /**
-     * Reports a producer disconnection.
+     * Reports a producer disconnection. Only the first one of a connection counts.
      */
     public void reportClientClose() {
         if (!ObserveUtils.isMetricsEnabled()) {
             return;
         }
+        String url = publisherUrl.getAndSet(null);
+        if (url == null) {
+            return;
+        }
         decrementGauge(
-                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl()),
+                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, url),
                 NatsObservabilityConstants.METRIC_PUBLISHERS[0],
                 NatsObservabilityConstants.METRIC_PUBLISHERS[1]);
 
+    }
+
+    /**
+     * Reports a producer disconnection once the connection is drained, like {@link NatsEventObserver#closedAfter}.
+     *
+     * @param drained completes when the connection is drained and closed, or {@code null} when draining failed
+     */
+    public void reportClientCloseAfter(CompletableFuture<Boolean> drained) {
+        if (drained == null) {
+            reportClientClose();
+        } else {
+            drained.whenComplete((result, error) -> reportClientClose());
+        }
     }
 
     /**
@@ -78,7 +108,7 @@ public class NatsMetricsReporter {
         if (!ObserveUtils.isMetricsEnabled()) {
             return;
         }
-        reportPublish(new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl(),
+        reportPublish(new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connectedUrl(),
                                               subject), size);
     }
 
@@ -92,7 +122,7 @@ public class NatsMetricsReporter {
             return;
         }
         incrementCounter(
-                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl(),
+                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connectedUrl(),
                                         subject),
                 NatsObservabilityConstants.METRIC_DELIVERED[0],
                 NatsObservabilityConstants.METRIC_DELIVERED[1]);
@@ -110,7 +140,7 @@ public class NatsMetricsReporter {
             return;
         }
         NatsObserverContext observerContext = new NatsObserverContext(
-                NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl(), subject);
+                NatsObservabilityConstants.CONTEXT_PRODUCER, connectedUrl(), subject);
         incrementCounter(observerContext,
                          NatsObservabilityConstants.METRIC_REQUEST[0],
                          NatsObservabilityConstants.METRIC_REQUEST[1]);
@@ -128,7 +158,7 @@ public class NatsMetricsReporter {
             return;
         }
         incrementCounter(
-                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl(),
+                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connectedUrl(),
                                         subject),
                 NatsObservabilityConstants.METRIC_RESPONSE[0],
                 NatsObservabilityConstants.METRIC_RESPONSE[1]);
@@ -160,7 +190,7 @@ public class NatsMetricsReporter {
             return;
         }
         decrementGauge(
-                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connection.getConnectedUrl(),
+                new NatsObserverContext(NatsObservabilityConstants.CONTEXT_PRODUCER, connectedUrl(),
                                         subject),
                 NatsObservabilityConstants.METRIC_SUBSCRIPTION[0],
                 NatsObservabilityConstants.METRIC_SUBSCRIPTION[1]);
@@ -191,7 +221,7 @@ public class NatsMetricsReporter {
         if (!ObserveUtils.isMetricsEnabled()) {
             return;
         }
-        reportConsume(new NatsObserverContext(NatsObservabilityConstants.CONTEXT_CONSUMER, connection.getConnectedUrl(),
+        reportConsume(new NatsObserverContext(NatsObservabilityConstants.CONTEXT_CONSUMER, connectedUrl(),
                                               subject), size);
     }
 
@@ -236,7 +266,7 @@ public class NatsMetricsReporter {
     }
 
     public void reportError(String subject, String context, String errorType) {
-        NatsObserverContext observerContext = new NatsObserverContext(context, connection.getConnectedUrl(), subject);
+        NatsObserverContext observerContext = new NatsObserverContext(context, connectedUrl(), subject);
         observerContext.addTag(NatsObservabilityConstants.TAG_ERROR_TYPE, errorType);
         incrementCounter(observerContext, NatsObservabilityConstants.METRIC_ERRORS[0],
                          NatsObservabilityConstants.METRIC_ERRORS[1]);
@@ -250,26 +280,47 @@ public class NatsMetricsReporter {
         if (metricRegistry == null) {
             return;
         }
-        metricRegistry.counter(new MetricId(
-                NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
-                .increment(amount);
+        try {
+            metricRegistry.counter(new MetricId(
+                    NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
+                    .increment(amount);
+        } catch (Throwable t) {
+            log.debug("Failed to report a NATS metric", t);
+        }
     }
 
     private static void incrementGauge(NatsObserverContext observerContext, String name, String desc) {
         if (metricRegistry == null) {
             return;
         }
-        metricRegistry.gauge(new MetricId(
-                NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
-                .increment();
+        try {
+            metricRegistry.gauge(new MetricId(
+                    NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
+                    .increment();
+        } catch (Throwable t) {
+            log.debug("Failed to report a NATS metric", t);
+        }
     }
 
     private static void decrementGauge(NatsObserverContext observerContext, String name, String desc) {
         if (metricRegistry == null) {
             return;
         }
-        metricRegistry.gauge(new MetricId(
-                NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
-                .decrement();
+        try {
+            metricRegistry.gauge(new MetricId(
+                    NatsObservabilityConstants.CONNECTOR_NAME + "_" + name, desc, observerContext.getAllTags()))
+                    .decrement();
+        } catch (Throwable t) {
+            log.debug("Failed to report a NATS metric", t);
+        }
+    }
+
+    // The NATS client has no URL once the connection is closed, and the close is reported after it
+    private String connectedUrl() {
+        String url = connection.getConnectedUrl();
+        if (url != null) {
+            lastConnectedUrl = url;
+        }
+        return lastConnectedUrl;
     }
 }

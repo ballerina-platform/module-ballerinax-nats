@@ -24,7 +24,9 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
 import io.ballerina.stdlib.nats.connection.ConnectionUtils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.ballerina.stdlib.nats.observability.NatsMetricsReporter;
+import io.ballerina.stdlib.nats.observability.NatsMetricsUtil;
 import io.ballerina.stdlib.nats.observability.NatsObservabilityConstants;
 import io.nats.client.Connection;
 import io.nats.client.Dispatcher;
@@ -35,6 +37,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 
@@ -72,6 +75,9 @@ public class ListenerUtils {
             natsMetricsReporter.reportConsumerError(NatsObservabilityConstants.UNKNOWN,
                     NatsObservabilityConstants.ERROR_TYPE_CLOSE);
             return Utils.createNatsError("Listener interrupted while closing NATS connection", e);
+        } finally {
+            NatsEventObserver.of(listenerObject).closed();
+            natsMetricsReporter.reportClientClose();
         }
         return null;
     }
@@ -97,9 +103,10 @@ public class ListenerUtils {
                         .getNativeData(Constants.BASIC_SUBSCRIPTION_LIST);
         natsMetricsReporter.reportBulkUnsubscription(subscriptionsList);
 
+        CompletableFuture<Boolean> drained = null;
         try {
             // Wait for the drain to succeed, passed 0 to wait forever.
-            natsConnection.drain(Duration.ZERO);
+            drained = natsConnection.drain(Duration.ZERO);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             natsMetricsReporter.reportConsumerError(NatsObservabilityConstants.UNKNOWN,
@@ -113,18 +120,24 @@ public class ListenerUtils {
             natsMetricsReporter.reportConsumerError(NatsObservabilityConstants.UNKNOWN,
                     NatsObservabilityConstants.ERROR_TYPE_CLOSE);
             return Utils.createNatsError("Connection is already closed.", e);
+        } finally {
+            NatsEventObserver.of(listenerObject).closedAfter(drained);
+            natsMetricsReporter.reportClientCloseAfter(drained);
         }
         return null;
     }
 
     public static Object consumerInit(BObject listenerObject, Object url, BMap connectionConfig) {
         Connection natsConnection;
+        NatsEventObserver observer = NatsEventObserver.attach(listenerObject, NatsMetricsUtil.TYPE_LISTENER, url,
+                connectionConfig.getStringValue(ConnectionUtils.INBOX_PREFIX).getValue());
         try {
             natsConnection = ConnectionUtils.getNatsConnection(url, connectionConfig);
         } catch (Exception e) {
             String errorMsg = "Error occurred while setting up the connection.";
             return Utils.createNatsError(errorMsg, e);
         }
+        observer.connected(natsConnection);
         listenerObject.addNativeData(Constants.NATS_METRIC_UTIL, new NatsMetricsReporter(natsConnection));
         listenerObject.addNativeData(Constants.NATS_CONNECTION, natsConnection);
         listenerObject.addNativeData(CONSTRAINT_VALIDATION,

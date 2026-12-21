@@ -18,6 +18,7 @@
 
 package io.ballerina.stdlib.nats.jetstream.client;
 
+import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.types.TypeTags;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.utils.TypeUtils;
@@ -28,6 +29,7 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.nats.Constants;
 import io.ballerina.stdlib.nats.Utils;
+import io.ballerina.stdlib.nats.observability.NatsEventObserver;
 import io.nats.client.JetStreamApiException;
 import io.nats.client.JetStreamManagement;
 import io.nats.client.api.DiscardPolicy;
@@ -45,7 +47,9 @@ public class ManagementUtils {
 
     private ManagementUtils() {}
 
-    public static Object addStream(BObject clientObject, BMap<BString, Object> streamConfig) {
+    public static Object addStream(Environment environment, BObject clientObject,
+                                   BMap<BString, Object> streamConfig) {
+        NatsEventObserver.of(clientObject).tagRuntimeCall(environment, getStreamName(streamConfig));
         try {
             JetStreamManagement jetStreamManagement =
                     (JetStreamManagement) clientObject.getNativeData(Constants.JET_STREAM_MANAGEMENT);
@@ -58,7 +62,9 @@ public class ManagementUtils {
         }
     }
 
-    public static Object updateStream(BObject clientObject, BMap<BString, Object> streamConfig) {
+    public static Object updateStream(Environment environment, BObject clientObject,
+                                   BMap<BString, Object> streamConfig) {
+        NatsEventObserver.of(clientObject).tagRuntimeCall(environment, getStreamName(streamConfig));
         try {
             JetStreamManagement jetStreamManagement =
                     (JetStreamManagement) clientObject.getNativeData(Constants.JET_STREAM_MANAGEMENT);
@@ -71,7 +77,8 @@ public class ManagementUtils {
         }
     }
 
-    public static Object deleteStream(BObject clientObject, BString streamName) {
+    public static Object deleteStream(Environment environment, BObject clientObject, BString streamName) {
+        NatsEventObserver.of(clientObject).tagRuntimeCall(environment, streamName.getValue());
         JetStreamManagement jetStreamManagement =
                 (JetStreamManagement) clientObject.getNativeData(Constants.JET_STREAM_MANAGEMENT);
         try {
@@ -83,7 +90,8 @@ public class ManagementUtils {
         }
     }
 
-    public static Object purgeStream(BObject clientObject, BString streamName) {
+    public static Object purgeStream(Environment environment, BObject clientObject, BString streamName) {
+        NatsEventObserver.of(clientObject).tagRuntimeCall(environment, streamName.getValue());
         JetStreamManagement jetStreamManagement =
                 (JetStreamManagement) clientObject.getNativeData(Constants.JET_STREAM_MANAGEMENT);
         try {
@@ -93,6 +101,11 @@ public class ManagementUtils {
             String errorMsg = "Error occurred while purging the stream.";
             return Utils.createNatsError(errorMsg, e);
         }
+    }
+
+    private static String getStreamName(BMap<BString, Object> streamConfig) {
+        Object name = streamConfig.get(StringUtils.fromString(Constants.STREAM_CONFIG_NAME));
+        return name == null ? null : name.toString();
     }
 
     public static StreamConfiguration getStreamConfig(BMap<BString, Object> streamConfig) {

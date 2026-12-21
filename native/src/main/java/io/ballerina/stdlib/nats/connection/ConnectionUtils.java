@@ -57,7 +57,7 @@ public class ConnectionUtils {
     private static final BString CONNECTION_TIMEOUT = StringUtils.fromString("connectionTimeout");
     private static final BString PING_INTERVAL = StringUtils.fromString("pingInterval");
     private static final BString MAX_PINGS_OUT = StringUtils.fromString("maxPingsOut");
-    private static final BString INBOX_PREFIX = StringUtils.fromString("inboxPrefix");
+    public static final BString INBOX_PREFIX = StringUtils.fromString("inboxPrefix");
     private static final BString NO_ECHO = StringUtils.fromString("noEcho");
     private static final BString RETRY_CONFIG = StringUtils.fromString("retryConfig");
     private static final BString PING_CONFIG = StringUtils.fromString("ping");
