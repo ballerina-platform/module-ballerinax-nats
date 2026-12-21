@@ -167,6 +167,38 @@ isolated function obsWaitUntil(isolated function () returns boolean condition, i
     return condition();
 }
 
+isolated string[] obsProbed = [];
+
+isolated function obsIsProbed(string subject) returns boolean {
+    lock {
+        return obsProbed.indexOf(subject) !is ();
+    }
+}
+
+Service obsProbeService = service object {
+    remote function onMessage(BytesMessage message) {
+        string subject = message.subject;
+        lock {
+            obsProbed.push(subject);
+        }
+    }
+};
+
+// Starts the listener, and waits until the server has its subscriptions. It does not confirm them, and drops what is
+// published before. It takes them in order, so once it delivers to the last one it has the others as well.
+function obsStart(Listener natsListener, Client natsClient, string probe) returns error? {
+    check natsListener.attach(obsProbeService, probe);
+    check natsListener.'start();
+    foreach int i in 0 ..< 100 {
+        check natsClient->publishMessage({subject: probe, content: "probe".toBytes()});
+        runtime:sleep(0.1);
+        if obsIsProbed(probe) {
+            return;
+        }
+    }
+    return error("the server does not deliver to " + probe);
+}
+
 // The mock tracer keeps the spans per service. The calls a test function makes are spans of the default service, and
 // the runtime names the services of this package ballerinax_nats_svc_<N>.
 function obsSpans() returns mockextension:Span[] {
@@ -242,7 +274,7 @@ function testObservedCoreMessages() returns error? {
     test:assertEquals(obsLinks("listener", OBS_CORE_PORT), listenerLinks + 1.0, "the listener's link is not up");
     check natsListener.attach(obsCoreService);
     check natsListener.attach(obsWildcardService);
-    check natsListener.'start();
+    check obsStart(natsListener, natsClient, "obsprobe.1");
 
     // 101 and 102 bytes, which no other handler here receives
     byte[] content = from int i in 0 ..< 101
@@ -367,7 +399,7 @@ function testObservedRequest() returns error? {
     Client natsClient = check new (DEFAULT_URL, inboxPrefix = "obs-inbox.");
     Listener natsListener = check new (DEFAULT_URL);
     check natsListener.attach(obsRequestService);
-    check natsListener.'start();
+    check obsStart(natsListener, natsClient, "obsprobe.2");
 
     ObsIntMessage reply = check natsClient->requestMessage({subject: OBS_REQUEST_SUBJECT, content: "four".toBytes()},
             10);
@@ -433,7 +465,7 @@ function testObservedBindingFailure() returns error? {
     Client natsClient = check new (DEFAULT_URL);
     Listener natsListener = check new (DEFAULT_URL);
     check natsListener.attach(obsBindingService);
-    check natsListener.'start();
+    check obsStart(natsListener, natsClient, "obsprobe.3");
     check natsClient->publishMessage({subject: OBS_BINDING_SUBJECT, content: "not a number"});
     check natsClient->publishMessage({subject: OBS_BINDING_SUBJECT, content: "not one either"});
     check natsClient->publishMessage({subject: OBS_BINDING_SUBJECT, content: 7001});
@@ -477,7 +509,7 @@ function testObservedHandlerFailure() returns error? {
     Client natsClient = check new (DEFAULT_URL);
     Listener natsListener = check new (DEFAULT_URL);
     check natsListener.attach(obsErrorService);
-    check natsListener.'start();
+    check obsStart(natsListener, natsClient, "obsprobe.4");
     check natsClient->publishMessage({subject: OBS_ERROR_SUBJECT, content: "error"});
     // One after the other, so that both handlers use the same mock tracer
     obsWaitForHandlerSpans(OBS_ERROR_SUBJECT, 1);
