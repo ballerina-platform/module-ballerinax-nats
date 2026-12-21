@@ -49,6 +49,7 @@ final class NatsConnectionState {
     private final String serverPort;
 
     private LinkState linkState = LinkState.NEW;
+    private boolean draining = false;
     private final Map<NatsDelivery.Key, NatsDelivery> unsettled = new HashMap<>();
 
     NatsConnectionState(String type, String serverAddress, String serverPort) {
@@ -98,6 +99,17 @@ final class NatsConnectionState {
             linkState = LinkState.DOWN;
             NatsMetricsUtil.reportLinksActive(linkContext(), -1);
         }
+    }
+
+    /**
+     * Records that the connection is being drained. The end of the drain closes it.
+     */
+    synchronized void draining() {
+        draining = true;
+    }
+
+    synchronized boolean isDraining() {
+        return draining && linkState != LinkState.CLOSED;
     }
 
     /**

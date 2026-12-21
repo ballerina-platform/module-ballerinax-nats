@@ -205,16 +205,15 @@ public class ListenerUtils {
         }
 
         // Actual NATS connection is not used in any other clients. So we can close the actual connection.
-        boolean draining = false;
         try {
             natsConnection.close();
-            draining = NatsEventObserver.isStillDraining(natsConnection);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return Utils.createNatsError("Listener interrupted while closing NATS connection.", e);
         } finally {
-            if (!draining) {
-                NatsEventObserver.of(listenerObject).closed();
+            NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+            if (!observer.isDraining()) {
+                observer.closed();
                 ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL)).reportClientClose();
             }
         }
@@ -242,9 +241,13 @@ public class ListenerUtils {
             Thread.currentThread().interrupt();
             return Utils.createNatsError("Error occurred while stopping the listener.", e);
         } finally {
-            NatsEventObserver.of(listenerObject).closedAfter(drained);
-            ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL))
-                    .reportClientCloseAfter(drained);
+            NatsEventObserver observer = NatsEventObserver.of(listenerObject);
+            // A second stop can fail while the drain of the first one still goes on
+            if (drained != null || !observer.isDraining()) {
+                observer.closedAfter(drained);
+                ((NatsMetricsReporter) listenerObject.getNativeData(Constants.NATS_METRIC_UTIL))
+                        .reportClientCloseAfter(drained);
+            }
         }
         return null;
     }

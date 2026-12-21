@@ -184,16 +184,11 @@ public final class NatsEventObserver {
     }
 
     /**
-     * Returns whether a close call returned while the connection is still being drained. The NATS client then only
-     * waits for a while, and the end of the drain closes the connection. Until then handlers still settle messages.
+     * Returns whether the connection is being drained. A close call then only waits for a while, and may be
+     * interrupted, but the end of the drain closes the connection. Until then handlers still settle messages.
      */
-    public static boolean isStillDraining(Connection connection) {
-        try {
-            return connection.getStatus() != Connection.Status.CLOSED;
-        } catch (Throwable t) {
-            log.debug("Failed to read the status of a NATS connection", t);
-            return false;
-        }
+    public boolean isDraining() {
+        return connectionState.isDraining();
     }
 
     /**
@@ -202,9 +197,13 @@ public final class NatsEventObserver {
      * @param drained completes when the connection is drained and closed, or {@code null} when draining failed
      */
     public void closedAfter(CompletableFuture<Boolean> drained) {
+        if (!enabled) {
+            return;
+        }
         if (drained == null) {
             closed();
         } else {
+            connectionState.draining();
             drained.whenComplete((result, error) -> closed());
         }
     }

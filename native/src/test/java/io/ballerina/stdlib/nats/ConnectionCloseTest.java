@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 import static io.ballerina.stdlib.nats.observability.ObservabilityTestSupport.metric;
 
@@ -59,11 +60,14 @@ public class ConnectionCloseTest {
                     case "getStatus" -> (closing[1] ? drained.isDone() : closing[0]) ? Connection.Status.CLOSED
                             : Connection.Status.CONNECTED;
                     case "close" -> {
+                        if (Thread.interrupted()) {
+                            throw new InterruptedException("interrupted");
+                        }
                         closing[0] = true;
                         yield null;
                     }
                     case "drain" -> {
-                        if (drained == null) {
+                        if (drained == null || closing[1] && Thread.interrupted()) {
                             throw new IllegalStateException("Connection is Draining");
                         }
                         closing[1] = true;
@@ -184,6 +188,55 @@ public class ConnectionCloseTest {
         assertOpen();
         drained.complete(true);
         assertClosed();
+    }
+
+    @Test
+    public void testInterruptedCloseDuringADrain() {
+        ObservabilityTestSupport.loadModule();
+        CompletableFuture<Boolean> drained = new CompletableFuture<>();
+        BObject client = connected(NatsMetricsUtil.TYPE_CLIENT, drained);
+        BObject jetStream = ObservabilityTestSupport.object();
+        io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.streamListenerInit(jetStream, client);
+        io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.gracefulStop(jetStream);
+        assertInterrupted(() -> CloseConnection.close(client));
+        assertInterrupted(() -> io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.immediateStop(jetStream));
+        // A second graceful stop that fails does not end the drain either
+        assertInterrupted(() -> io.ballerina.stdlib.nats.jetstream.listener.ListenerUtils.gracefulStop(jetStream));
+        assertOpen();
+        drained.complete(true);
+        assertClosed();
+
+        reset();
+        CompletableFuture<Boolean> coreDrained = new CompletableFuture<>();
+        BObject core = connected(NatsMetricsUtil.TYPE_LISTENER, coreDrained);
+        io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core);
+        assertInterrupted(() -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.immediateStop(core));
+        assertInterrupted(() -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.gracefulStop(core));
+        assertOpen();
+        coreDrained.complete(true);
+        assertClosed();
+    }
+
+    // Nothing else would take the connection off the gauges
+    @Test
+    public void testInterruptedCloseWithoutADrain() {
+        ObservabilityTestSupport.loadModule();
+        BObject client = connected(NatsMetricsUtil.TYPE_CLIENT);
+        assertInterrupted(() -> CloseConnection.close(client));
+        assertClosed();
+        reset();
+        BObject listener = connected(NatsMetricsUtil.TYPE_LISTENER);
+        assertInterrupted(() -> io.ballerina.stdlib.nats.basic.consumer.ListenerUtils.immediateStop(listener));
+        assertClosed();
+    }
+
+    private static void assertInterrupted(Supplier<Object> stop) {
+        Thread.currentThread().interrupt();
+        try {
+            Assert.assertTrue(stop.get() instanceof BError, "the call was not interrupted");
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
